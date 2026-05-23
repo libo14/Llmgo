@@ -1,0 +1,20 @@
+﻿# Local Android config
+local.properties
+*.local
+.env
+.env.*
+!.env.example
+
+# Gradle / Android build outputs
+.gradle/
+build/
+app/build/
+
+# IDE / OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
