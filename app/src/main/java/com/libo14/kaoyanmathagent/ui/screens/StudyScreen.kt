@@ -50,10 +50,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.libo14.kaoyanmathagent.R
+import com.libo14.kaoyanmathagent.data.LearningAssetEntity
 import com.libo14.kaoyanmathagent.data.ThreadMessageEntity
 import com.libo14.kaoyanmathagent.ui.AppUiState
 import com.libo14.kaoyanmathagent.ui.AppViewModel
 import com.libo14.kaoyanmathagent.ui.render.AutoHeightArticleWebView
+import com.libo14.kaoyanmathagent.ui.render.parseStructuredAnswer
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val ChatBackground = Color(0xFFF6F8FC)
@@ -81,11 +83,12 @@ fun StudyScreen(
     ) {
         ChatTopBar(state, actions)
         ConversationBody(
+            contextAsset = state.activeContextAsset,
             messages = state.chatMessages,
             loading = state.loading,
             status = state.status,
             error = state.errorMessage,
-            onRetry = actions::sendConversationMessage,
+            onRetry = actions::retryLastConversationMessage,
             onDismissError = actions::clearError,
             modifier = Modifier.weight(1f)
         )
@@ -128,6 +131,7 @@ private fun ChatTopBar(state: AppUiState, actions: AppViewModel) {
 
 @Composable
 private fun ConversationBody(
+    contextAsset: LearningAssetEntity?,
     messages: List<ThreadMessageEntity>,
     loading: Boolean,
     status: String,
@@ -151,33 +155,116 @@ private fun ConversationBody(
             listState.animateScrollToItem(messages.lastIndex)
         }
     }
-    LazyColumn(
-        state = listState,
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 14.dp, bottom = 14.dp)
-    ) {
-        if (messages.isEmpty()) {
-            item { Spacer(Modifier.height(240.dp)) }
-        } else {
-            items(messages, key = { it.id }) { message ->
-                MessageBubble(message)
+    Column(modifier.fillMaxWidth()) {
+        if (contextAsset != null) {
+            AssetContextPreview(contextAsset)
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 14.dp, bottom = 14.dp)
+        ) {
+            if (messages.isEmpty()) {
+                item { Spacer(Modifier.height(80.dp)) }
+            } else {
+                items(messages, key = { it.id }) { message ->
+                    MessageBubble(message)
+                }
             }
-        }
-        if (loading) {
-            item { ThinkingCard(status.ifBlank { "正在思考" }) }
-        }
-        if (error != null && !loading) {
-            item {
-                ConversationErrorCard(
-                    message = error,
-                    onRetry = onRetry,
-                    onDismiss = onDismissError
-                )
+            if (loading) {
+                item { ThinkingCard(status.ifBlank { "正在思考" }) }
+            }
+            if (error != null && !loading) {
+                item {
+                    ConversationErrorCard(
+                        message = error,
+                        onRetry = onRetry,
+                        onDismiss = onDismissError
+                    )
+                }
             }
         }
     }
 }
+
+@Composable
+private fun AssetContextPreview(asset: LearningAssetEntity) {
+    var expanded by remember(asset.id) { mutableStateOf(false) }
+    val sections = remember(asset.content) { parseStructuredAnswer(asset.content) }
+    val question = listOf(
+        sections.firstOrNull { it.title == "问题" }?.content,
+        sections.firstOrNull { it.title == "题目识别" }?.content,
+        sections.firstOrNull { it.title == "核心问题" }?.content,
+        asset.title
+    ).firstOrNull { !it.isNullOrBlank() }.orEmpty()
+    val core = sections.firstOrNull { it.title == "核心问题" }?.content.orEmpty()
+    val tags = asset.knowledgePoints
+        .split("，", ",", "、", "；", ";", "\n")
+        .map { it.trim().removePrefix("#") }
+        .filter { it.isNotBlank() }
+        .take(3)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 8.dp)
+            .background(Card, RoundedCornerShape(18.dp))
+            .border(1.dp, Line.copy(alpha = 0.72f), RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("复习卡片", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                Text(if (expanded) "收起" else "展开", color = Accent, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            cleanAssetPreviewLine(question).ifBlank { "围绕当前收藏资料继续追问" },
+            color = Ink,
+            fontSize = 14.sp,
+            lineHeight = 21.sp,
+            maxLines = if (expanded) 5 else 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (tags.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                tags.forEach { tag ->
+                    Box(
+                        Modifier
+                            .background(Soft, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("# $tag", color = Muted, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+        if (expanded && core.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                cleanAssetPreviewLine(core),
+                color = Muted,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun cleanAssetPreviewLine(value: String): String =
+    value.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+        .orEmpty()
+        .replace(Regex("""[#*_`>{}\[\]]"""), "")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
 
 @Composable
 private fun MessageBubble(message: ThreadMessageEntity) {
@@ -351,7 +438,7 @@ private fun UserMessageImage(imageUri: String) {
             .border(1.dp, Line.copy(alpha = 0.65f), RoundedCornerShape(13.dp)),
         factory = { context ->
             android.widget.ImageView(context).apply {
-                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
             }
         },
@@ -417,7 +504,7 @@ private fun ComposerImageThumbnail(uri: Uri, onRemove: () -> Unit) {
                 .border(1.dp, Line, RoundedCornerShape(14.dp)),
             factory = { context ->
                 android.widget.ImageView(context).apply {
-                    scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 }
             },

@@ -9,6 +9,7 @@ import android.net.Uri
 import android.util.Base64
 import com.libo14.kaoyanmathagent.data.ApiProfile
 import com.libo14.kaoyanmathagent.data.ThreadMessageEntity
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -89,9 +90,9 @@ class OpenAiCompatibleClient(private val context: Context) {
         val payload = JSONObject()
             .put("model", profile.model)
             .put("temperature", 0.0)
-            .put("max_tokens", 1600)
+            .put("max_tokens", 2048)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
-        return post(profile, payload)
+        return postWithTransientRetries(profile, payload, maxAttempts = 3)
     }
 
     suspend fun chatWithImage(
@@ -127,23 +128,45 @@ class OpenAiCompatibleClient(private val context: Context) {
             .put("max_tokens", maxTokens)
             .put("messages", messages)
         return runCatching {
-            post(profile, payload)
+            postWithTransientRetries(profile, payload, maxAttempts = 3)
         }.getOrElse { firstError ->
             if (!isLengthLimitedBlankContent(firstError)) throw firstError
             val retryPayload = JSONObject(payload.toString())
                 .put("max_tokens", retryTokenBudget(maxTokens))
-            post(profile, retryPayload)
+            postWithTransientRetries(profile, retryPayload, maxAttempts = 2)
         }
+    }
+
+    private suspend fun postWithTransientRetries(
+        profile: ApiProfile,
+        payload: JSONObject,
+        maxAttempts: Int
+    ): String {
+        var lastError: Throwable? = null
+        repeat(maxAttempts.coerceAtLeast(1)) { attempt ->
+            try {
+                return post(profile, payload)
+            } catch (error: Throwable) {
+                lastError = error
+                if (attempt == maxAttempts - 1 || !isTransientModelError(error)) throw error
+                delay(650L * (attempt + 1))
+            }
+        }
+        throw lastError ?: IllegalStateException("模型请求失败，请稍后重试。")
     }
 
     private suspend fun post(profile: ApiProfile, payload: JSONObject): String {
         require(profile.apiKey.isNotBlank()) { "请先配置 API Key" }
         val url = normalizeChatUrl(profile.baseUrl)
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer ${profile.apiKey}")
             .addHeader("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+        if (isXiaomiProfile(profile)) {
+            requestBuilder.addHeader("api-key", profile.apiKey.trim())
+        }
+        val request = requestBuilder
+            .post(compatiblePayload(profile, payload).toString().toRequestBody("application/json".toMediaType()))
             .build()
         return http.newCall(request).awaitContent()
     }
@@ -166,6 +189,21 @@ class OpenAiCompatibleClient(private val context: Context) {
         return payload
     }
 
+    private fun compatiblePayload(profile: ApiProfile, payload: JSONObject): JSONObject {
+        if (!isXiaomiProfile(profile)) return payload
+        val adjusted = JSONObject(payload.toString())
+        val tokenBudget = adjusted.optInt("max_tokens", 2048).takeIf { it > 0 } ?: 2048
+        adjusted.put("max_completion_tokens", tokenBudget)
+        adjusted.put("thinking", JSONObject().put("type", "disabled"))
+        return adjusted
+    }
+
+    private fun isXiaomiProfile(profile: ApiProfile): Boolean {
+        val baseUrl = profile.baseUrl.lowercase()
+        val model = profile.model.lowercase()
+        return baseUrl.contains("xiaomimimo.com") || model.startsWith("mimo-")
+    }
+
     private fun retryTokenBudget(maxTokens: Int): Int =
         (maxTokens * 2).coerceAtLeast(8000).coerceAtMost(12000)
 
@@ -173,6 +211,20 @@ class OpenAiCompatibleClient(private val context: Context) {
         val message = error.message.orEmpty()
         return message.contains("模型没有返回可展示的内容") &&
             message.contains("finish_reason=length")
+    }
+
+    private fun isTransientModelError(error: Throwable): Boolean {
+        val message = error.message.orEmpty()
+        if (message.contains("Canceled", ignoreCase = true)) return false
+        if (message.contains("401") || message.contains("403")) return false
+        if (message.contains("API Key", ignoreCase = true)) return false
+        if (error is IOException) return true
+        return Regex("""HTTP\s+(408|429|5\d\d)""").containsMatchIn(message) ||
+            message.contains("timeout", ignoreCase = true) ||
+            message.contains("timed out", ignoreCase = true) ||
+            message.contains("connection", ignoreCase = true) ||
+            message.contains("unexpected end", ignoreCase = true) ||
+            message.contains("模型没有返回可展示的内容")
     }
 
     private fun normalizeChatUrl(baseUrl: String): String {
@@ -386,16 +438,17 @@ object Prompts {
     """.trimIndent()
 
     fun imageRecognition(userHint: String): String = """
-        你是考研数学题目识别助手。请把图片中的题目完整转写成可阅读文本。
+        你是专业的考研数学 OCR 题干提取助手。请严格按图片内容逐字逐句转写，不得解题、总结、改写或自由补充。
         要求：
-        1. 只输出题目本身，不要解答。
-        2. 所有数学表达式都必须使用标准 LaTeX：行内公式用 \( ... \)，独立公式用 \[ ... \]。例如 \(f'(x)\ge 0\)、\(g(x)=f(0)(1-x)+f(1)x\)。
-        3. 选择题必须完整识别 A/B/C/D 选项。
-        4. 看不清的位置用“疑似”标注，不要编造。
-        5. 不要输出“题目识别”“完整题目”“以下是题目”等标签或说明。
-        6. 不要使用 Markdown 标题符号 #，不要使用 ※、特殊装饰符、乱码符号；不要把公式写成普通文本。
-        7. 第一行必须直接从原题开始，例如“（9）设……”，不要添加任何额外文字。
-        8. 用户补充：${userHint.ifBlank { "无" }}
+        1. 只输出题目本身，不要输出任何解释、提示、分析或答案。
+        2. 按人类阅读顺序从左到右、从上到下转写；多栏时先左栏后右栏。
+        3. 忽略水印、页码、页眉页脚、装饰边框和空白区域。
+        4. 保留原始段落、换行、编号、标点和 A/B/C/D 选项；选择题必须完整识别所有选项。
+        5. 数学公式必须转为标准 LaTeX：行内公式用 \( ... \)，独立公式用 \[ ... \]。
+        6. 看不清的位置用“疑似……”标注；确实缺失或被裁切的位置写“[图片裁切，条件缺失]”，不要猜。
+        7. 不要输出 Markdown 标题符号 #、项目装饰符、外部图片链接、TikZ、SVG、CodeCogs 或 HTML。
+        8. 第一行必须直接从原题开始，例如“（9）设……”，不要写“题目如下”“识别结果”等额外文字。
+        9. 用户补充：${userHint.ifBlank { "无" }}
     """.trimIndent()
 
     fun solveWithLocalContext(question: String, localContext: String): List<ChatMessage> = listOf(
@@ -456,6 +509,39 @@ object Prompts {
         return listOf(system) + boundedHistory + user
     }
 
+    fun assetContextConversation(
+        assetContext: String,
+        userQuestion: String,
+        history: List<ThreadMessageEntity>
+    ): List<ChatMessage> {
+        val system = ChatMessage("system", """
+            你是考研数学对话式学习助手。用户正在围绕一张复习卡片追问。
+            复习卡片是固定上下文，只用于理解当前问题；不要把卡片全文复述给用户。
+            回答必须聚焦学生本轮问题，必要时引用卡片中的题目、知识点或易错提醒。
+            数学公式必须使用标准 LaTeX：行内公式用 \( ... \)，独立公式用 \[ ... \]。
+            可以使用 Markdown 二级标题 ##，不要使用 ### 或更深层级标题。
+            不要生成 Markdown 图片、外部图片链接、CodeCogs 链接、TikZ/PGFPlots/SVG/HTML 画图代码；需要说明图形时，只用文字描述边界、交点和变换过程。
+        """.trimIndent())
+        val boundedHistory = history.takeLast(6).mapNotNull { message ->
+            val role = when (message.role) {
+                "assistant" -> "assistant"
+                "user" -> "user"
+                else -> return@mapNotNull null
+            }
+            ChatMessage(role, message.content.take(2500))
+        }
+        val user = ChatMessage("user", """
+            【复习卡片上下文】
+            $assetContext
+
+            【学生本轮追问】
+            $userQuestion
+
+            请根据复习卡片上下文回答本轮追问；如果问题超出卡片范围，可以补充必要背景，但不要展开成完整重新解析。
+        """.trimIndent())
+        return listOf(system) + boundedHistory + user
+    }
+
     fun conversationSummary(title: String, sourceQuestion: String, messages: List<ThreadMessageEntity>): List<ChatMessage> {
         val transcript = messages.joinToString("\n\n") { message ->
             val speaker = if (message.role == "assistant") "助手" else "学生"
@@ -469,24 +555,25 @@ object Prompts {
                 不要照抄整段对话，要总结为可回看、可复习、可执行的学习资料。
                 数学公式必须使用标准 LaTeX：行内公式用 \( ... \)，独立公式用 \[ ... \]。
                 不要生成 Markdown 图片、外部图片链接、CodeCogs 链接、TikZ/PGFPlots/SVG/HTML 画图代码；需要说明图形时，只用文字描述边界、交点和变换过程。
-                内容要包含：原题、核心问题、知识点、解题/复盘思路、易错提醒、复习卡。
+                内容要包含：问题、核心问题、知识点、解题/复盘思路、易错提醒、复习卡。
             """.trimIndent()),
             ChatMessage("user", """
                 【建议标题】
                 $title
 
-                【后台识别/原题文本】
+                【后台识别/问题文本】
                 ${sourceQuestion.ifBlank { "暂无明确原题文本" }}
 
                 【完整对话】
                 $transcript
 
                 请按以下结构输出：
-                ## 原题
-                如果后台识别/原题文本是具体题目，请整理为可渲染的原题；如果只是普通对话，请写“本次收藏来自普通学习对话”。
-
-                ## $title
-                用 1-2 句话概括这段对话解决了什么。
+                ## 问题
+                只能写真实数学题或具体学习问题：
+                - 如果用户上传图片，写图片 OCR 题干。
+                - 如果用户直接提供原题，写用户原题。
+                - 如果用户让你“出一道/来一道/推荐一道/练一道”题，必须从助手回答中提取那道完整练习题，不能写用户的请求句。
+                - 不能写“怎么做”“这道题”“来一道经典考研数学题”等操作性短句。
 
                 ## 核心问题
                 总结学生真正卡住的问题。

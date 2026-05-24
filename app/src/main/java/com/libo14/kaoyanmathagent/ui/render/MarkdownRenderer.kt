@@ -306,7 +306,7 @@ private fun ArticleWebViewInternal(
                                 post { latestHeight.value(px) }
                             }
                         },
-                        "KaoyanRender"
+                        "LlmgoRender"
                     )
                     webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView, url: String?) {
@@ -327,8 +327,8 @@ private fun ArticleWebViewInternal(
                                     ) + 2);
                                   }
                                   function reportHeight() {
-                                    if (window.KaoyanRender && window.KaoyanRender.height) {
-                                      window.KaoyanRender.height(measureHeight());
+                                    if (window.LlmgoRender && window.LlmgoRender.height) {
+                                      window.LlmgoRender.height(measureHeight());
                                     }
                                   }
                                   function done() {
@@ -339,7 +339,7 @@ private fun ArticleWebViewInternal(
                                       setTimeout(reportHeight, delay);
                                     });
                                     setTimeout(function() {
-                                      if (window.KaoyanRender) window.KaoyanRender.ready();
+                                      if (window.LlmgoRender) window.LlmgoRender.ready();
                                     }, 120);
                                   }
                                   if (window.ResizeObserver && document.body) {
@@ -652,7 +652,7 @@ private fun markdownToHtml(markdown: String, compact: Boolean = false, structure
 }
 
 private val structuredTitles = listOf(
-    "原题",
+    "问题",
     "题目识别",
     "核心问题",
     "涉及知识点",
@@ -666,9 +666,10 @@ private val structuredTitles = listOf(
 )
 
 private val structuredTitleAliases = mapOf(
-    "题目" to "原题",
-    "题干" to "原题",
-    "完整题目" to "原题",
+    "原题" to "问题",
+    "题目" to "问题",
+    "题干" to "问题",
+    "完整题目" to "问题",
     "题干识别" to "题目识别",
     "知识点" to "涉及知识点",
     "核心知识点" to "涉及知识点",
@@ -714,7 +715,7 @@ private fun structuredSectionsToHtml(sections: List<AnswerSection>): String =
     }
 
 private fun readingOrderSections(sections: List<AnswerSection>): List<AnswerSection> {
-    val questionTitles = setOf("原题", "题目识别")
+    val questionTitles = setOf("问题", "题目识别")
     val questionSections = sections.filter { it.title in questionTitles }
     if (questionSections.isEmpty()) return sections
     return questionSections + sections.filterNot { it.title in questionTitles }
@@ -739,9 +740,9 @@ private fun canonicalTitle(title: String): String =
     title.replace(Regex("""[\s#：:【】\[\]（）()]"""), "")
 
 private fun sectionAnchor(title: String): String = when (title) {
-    "原题" -> "section-original-question"
+    "问题" -> "section-question"
     "核心问题" -> "section-core"
-    "题目识别" -> "section-question"
+    "题目识别" -> "section-question-recognition"
     "涉及知识点" -> "section-knowledge"
     "知识点" -> "section-knowledge"
     "解题思路" -> "section-idea"

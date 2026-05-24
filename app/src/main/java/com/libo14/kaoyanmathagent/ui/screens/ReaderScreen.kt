@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -44,18 +45,6 @@ import com.libo14.kaoyanmathagent.orchestrator.SolveResult
 import com.libo14.kaoyanmathagent.ui.AppUiState
 import com.libo14.kaoyanmathagent.ui.AppViewModel
 import com.libo14.kaoyanmathagent.ui.ReaderSource
-import com.libo14.kaoyanmathagent.ui.components.Accent as UiAccent
-import com.libo14.kaoyanmathagent.ui.components.AccentSoft as UiAccentSoft
-import com.libo14.kaoyanmathagent.ui.components.Card as UiCard
-import com.libo14.kaoyanmathagent.ui.components.Chip as UiChip
-import com.libo14.kaoyanmathagent.ui.components.Danger as UiDanger
-import com.libo14.kaoyanmathagent.ui.components.Good as UiGood
-import com.libo14.kaoyanmathagent.ui.components.Ink as UiInk
-import com.libo14.kaoyanmathagent.ui.components.Line as UiLine
-import com.libo14.kaoyanmathagent.ui.components.Muted as UiMuted
-import com.libo14.kaoyanmathagent.ui.components.Paper as UiPaper
-import com.libo14.kaoyanmathagent.ui.components.ReadingAction as UiReadingAction
-import com.libo14.kaoyanmathagent.ui.components.Warn as UiWarn
 import com.libo14.kaoyanmathagent.ui.render.AnswerSection
 import com.libo14.kaoyanmathagent.ui.render.ArticleWebView
 import com.libo14.kaoyanmathagent.ui.render.ArticleWebViewController
@@ -64,6 +53,46 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private val UiPaper = Color(0xFFF8FAFC)
+private val UiInk = Color(0xFF0F172A)
+private val UiMuted = Color(0xFF64748B)
+private val UiLine = Color(0xFFE2E8F0)
+private val UiCard = Color(0xFFFFFFFF)
+private val UiAccent = Color(0xFF4F46E5)
+private val UiAccentSoft = Color(0xFFE0E7FF)
+private val UiGood = Color(0xFF059669)
+private val UiWarn = Color(0xFFD97706)
+private val UiDanger = Color(0xFFDC2626)
+
+@Composable
+private fun UiChip(
+    text: String,
+    active: Boolean = false,
+    tone: Color = UiAccent
+) {
+    Box(
+        Modifier
+            .background(if (active) tone else Color(0xFFF1F5F9), RoundedCornerShape(50))
+            .border(1.dp, if (active) tone else UiLine, RoundedCornerShape(50))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text,
+            color = if (active) UiCard else UiMuted,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun UiReadingAction(text: String, onClick: () -> Unit) {
+    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)) {
+        Text(text, color = UiInk, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    }
+}
 
 @Composable
 fun ReaderScreen(
@@ -576,7 +605,7 @@ private fun LearningAssetEntity.toReaderContent(): ReaderContent {
 
 private fun readerAssetMarkdown(markdown: String, title: String): String {
     val sections = parseStructuredAnswer(markdown)
-    val hasQuestion = sections.any { it.title == "原题" || it.title == "题目识别" }
+    val hasQuestion = sections.any { it.title == "问题" || it.title == "题目识别" }
     if (hasQuestion || markdown.isBlank()) return markdown
     val coreQuestion = sections.firstOrNull { it.title == "核心问题" }?.content.orEmpty()
     val fallback = listOf(title, coreQuestion)
@@ -584,7 +613,7 @@ private fun readerAssetMarkdown(markdown: String, title: String): String {
         .firstOrNull { it.isNotBlank() && !looksLikeGenericReaderTitle(it) }
         .orEmpty()
     if (fallback.isBlank()) return markdown
-    return "## 原题\n\n$fallback\n\n$markdown"
+    return "## 问题\n\n$fallback\n\n$markdown"
 }
 
 private fun cleanReaderQuestionCandidate(value: String): String =

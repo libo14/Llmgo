@@ -31,7 +31,7 @@ import com.libo14.kaoyanmathagent.ui.screens.SetupScreen
 import com.libo14.kaoyanmathagent.ui.screens.StudyScreen
 
 @Composable
-fun KaoyanMathApp(
+fun LlmgoApp(
     state: AppUiState,
     actions: AppViewModel,
     openCamera: () -> Unit,
@@ -75,7 +75,7 @@ private fun SetupShell(state: AppUiState, actions: AppViewModel) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Spacer(Modifier.height(44.dp))
-        Text("Kaoyan MathAgent", fontSize = 31.sp, color = Ink)
+        Text("Llmgo", fontSize = 31.sp, color = Ink)
         Spacer(Modifier.height(8.dp))
         Text("考研数学智能学习助手", color = Muted, fontSize = 14.sp)
         Spacer(Modifier.height(32.dp))

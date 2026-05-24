@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,22 +29,61 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.libo14.kaoyanmathagent.data.ApiProfile
 import com.libo14.kaoyanmathagent.ui.AppUiState
 import com.libo14.kaoyanmathagent.ui.AppViewModel
-import com.libo14.kaoyanmathagent.ui.components.Accent
-import com.libo14.kaoyanmathagent.ui.components.AccentSoft
-import com.libo14.kaoyanmathagent.ui.components.Card
-import com.libo14.kaoyanmathagent.ui.components.Danger
-import com.libo14.kaoyanmathagent.ui.components.Ink
-import com.libo14.kaoyanmathagent.ui.components.Line
-import com.libo14.kaoyanmathagent.ui.components.Muted
-import com.libo14.kaoyanmathagent.ui.components.OutlineAction
-import com.libo14.kaoyanmathagent.ui.components.Soft
-import com.libo14.kaoyanmathagent.ui.components.ThinField
+
+private val Ink = Color(0xFF0F172A)
+private val Muted = Color(0xFF64748B)
+private val Line = Color(0xFFE2E8F0)
+private val Card = Color(0xFFFFFFFF)
+private val Soft = Color(0xFFF1F5F9)
+private val Accent = Color(0xFF4F46E5)
+private val AccentSoft = Color(0xFFE0E7FF)
+private val Danger = Color(0xFFDC2626)
+
+@Composable
+private fun ThinField(label: String, value: String, onValue: (String) -> Unit, placeholder: String) {
+    Text(label, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 13.sp)
+    Spacer(Modifier.height(7.dp))
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValue,
+        placeholder = { Text(placeholder, color = Muted) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp)
+    )
+    Spacer(Modifier.height(14.dp))
+}
+
+@Composable
+private fun OutlineAction(
+    text: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.height(50.dp),
+        shape = RoundedCornerShape(14.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (enabled) Accent else Soft,
+            contentColor = if (enabled) Card else Muted,
+            disabledContainerColor = Soft,
+            disabledContentColor = Muted
+        ),
+        border = null
+    ) {
+        Text(text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
 
 @Composable
 fun SettingsScreen(state: AppUiState, actions: AppViewModel, openImport: () -> Unit) {
@@ -98,6 +140,9 @@ fun SettingsScreen(state: AppUiState, actions: AppViewModel, openImport: () -> U
                     ThinField("视觉 API Key", visionKey, { visionKey = it }, "留空则使用主 API Key")
                     ThinField("视觉 API 地址", visionUrl, { visionUrl = it }, "https://api.siliconflow.cn/v1")
                     ThinField("视觉模型", visionModel, { visionModel = it }, "Qwen/Qwen2.5-VL-32B-Instruct")
+                    VisionModelHint(visionModel, visionUrl)
+                } else {
+                    VisionModelHint(mainModel, mainUrl)
                 }
             }
         }
@@ -183,6 +228,33 @@ fun SettingsScreen(state: AppUiState, actions: AppViewModel, openImport: () -> U
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun VisionModelHint(model: String, baseUrl: String) {
+    val warning = visionModelWarning(model, baseUrl)
+    val text = warning ?: "图片 OCR 推荐使用 mimo-v2.5、mimo-v2-omni 或 Qwen2.5-VL 等多模态模型。"
+    val color = if (warning == null) Muted else Danger
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .background(if (warning == null) Soft else Danger.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+            .border(1.dp, if (warning == null) Line else Danger.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Text(text, color = color, fontSize = 12.sp, lineHeight = 18.sp)
+    }
+}
+
+private fun visionModelWarning(model: String, baseUrl: String): String? {
+    val value = "${model.lowercase()} ${baseUrl.lowercase()}"
+    return when {
+        "mimo-v2.5-pro" in value || "mimo-v2-pro" in value || "mimo-v2-flash" in value ->
+            "当前填写的 MiMo 模型偏文本/推理，不适合作为图片 OCR。请改用 mimo-v2.5 或 mimo-v2-omni。"
+        "deepseek" in value ->
+            "DeepSeek 通常是文本模型，不能直接识别图片。建议开启单独视觉模型并填写 mimo-v2.5。"
+        else -> null
     }
 }
 

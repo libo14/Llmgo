@@ -79,6 +79,7 @@ class TutorOrchestrator(
         currentThreadId: String?,
         text: String,
         imageUri: Uri?,
+        contextAsset: LearningAssetEntity? = null,
         onProgress: (SolveProgress) -> Unit = {}
     ): SolveResult {
         require(settings.configured) { "请先配置主 API" }
@@ -96,6 +97,7 @@ class TutorOrchestrator(
                     questionText = displayQuestion,
                     answerMarkdown = "",
                     sourceQuestionId = null,
+                    sourceAssetId = contextAsset?.id,
                     createdAt = now,
                     updatedAt = now
                 )
@@ -112,24 +114,53 @@ class TutorOrchestrator(
             )
         )
 
-        val questionText = text.trim().ifBlank { if (imageUri != null) "图片题目" else "" }
+        val recognizedQuestion = if (imageUri != null) {
+            onProgress(SolveProgress("正在识别题干"))
+            runCatching {
+                recognizeQuestionImage(settings, imageUri, text)
+            }.getOrElse { error ->
+                throw IllegalStateException("视觉 OCR 失败：${friendlyModelError(error)}")
+            }
+        } else {
+            ""
+        }
+        val questionText = buildString {
+            if (recognizedQuestion.isNotBlank()) append(cleanQuestionText(recognizedQuestion))
+            val userText = text.trim()
+            if (userText.isNotBlank() && !isPlaceholderQuestion(userText)) {
+                if (isNotEmpty()) append("\n\n")
+                append(userText)
+            }
+            if (isBlank() && imageUri != null) append("图片题目")
+        }.trim()
         require(questionText.isNotBlank()) { "请输入问题或选择题目图片" }
 
-        val local = if (imageUri == null) {
+        val local = if (imageUri == null && contextAsset == null) {
             onProgress(SolveProgress("检索本地题库"))
+            retrieve(questionText)
+        } else if (imageUri != null && contextAsset == null) {
+            onProgress(SolveProgress("检索本地题库", recognizedQuestion.takeIf { it.isNotBlank() }))
             retrieve(questionText)
         } else {
             emptyList()
         }
 
-        onProgress(SolveProgress(if (imageUri == null) "生成对话回答" else "正在看图解题"))
+        onProgress(SolveProgress(if (imageUri == null) "生成对话回答" else "正在生成解答", recognizedQuestion.takeIf { it.isNotBlank() }))
         val answer = runCatching {
-            if (imageUri != null) {
-                llm.chatWithImage(
+            if (contextAsset != null) {
+                llm.chat(
                     profile = settings.main,
-                    userText = text,
-                    imageUri = imageUri,
-                    history = history,
+                    messages = Prompts.assetContextConversation(
+                        assetContext = buildString {
+                            append(assetContextPrompt(contextAsset))
+                            if (recognizedQuestion.isNotBlank()) {
+                                append("\n\n【本轮图片题干 OCR】\n")
+                                append(recognizedQuestion)
+                            }
+                        },
+                        userQuestion = questionText,
+                        history = history
+                    ),
                     temperature = 0.25
                 )
             } else {
@@ -144,7 +175,7 @@ class TutorOrchestrator(
                 )
             }
         }.getOrElse { error ->
-            throw IllegalStateException("主模型回答失败：${friendlyModelError(error)}")
+            throw IllegalStateException("主模型解题失败：${friendlyModelError(error)}")
         }
 
         val answeredAt = System.currentTimeMillis()
@@ -159,6 +190,7 @@ class TutorOrchestrator(
             },
             answerMarkdown = existingThread?.answerMarkdown?.takeIf { it.isNotBlank() } ?: answer,
             sourceQuestionId = existingThread?.sourceQuestionId ?: primaryMatch?.id,
+            sourceAssetId = existingThread?.sourceAssetId ?: contextAsset?.id,
             createdAt = existingThread?.createdAt ?: now,
             updatedAt = answeredAt
         )
@@ -169,7 +201,7 @@ class TutorOrchestrator(
             threadId = threadId,
             questionText = questionText,
             answerMarkdown = thread.answerMarkdown,
-            route = if (imageUri != null) "vision_direct" else if (local.isEmpty()) "model" else "local_plus_model",
+            route = if (contextAsset != null) "asset_context" else if (imageUri != null) "vision_ocr_plus_model" else if (local.isEmpty()) "model" else "local_plus_model",
             localMatches = local,
             localMatchSummary = summarizeLocalMatches(local)
         )
@@ -360,17 +392,18 @@ class TutorOrchestrator(
         val messages = threadDao.messages(threadId)
         require(messages.isNotEmpty()) { "当前对话还没有可总结的内容" }
         val now = System.currentTimeMillis()
+        val sourceQuestion = conversationSummaryQuestion(settings, thread, messages)
         val rawSummary = runCatching {
             llm.chat(
                 profile = settings.main,
-                messages = Prompts.conversationSummary(thread.title, thread.questionText, messages),
+                messages = Prompts.conversationSummary(thread.title, sourceQuestion, messages),
                 temperature = 0.2,
                 maxTokens = 2600
             )
         }.getOrElse { error ->
             throw IllegalStateException("收藏总结失败：${friendlyModelError(error)}")
         }
-        val summary = normalizeConversationSummary(rawSummary, thread.questionText)
+        val summary = normalizeConversationSummary(rawSummary, sourceQuestion)
         val title = summaryTitle(summary, thread.title).ifBlank { thread.title }
         val knowledgePoints = inferKnowledgePoints(summary)
         val existing = assetDao.findBySourceThreadAndType(threadId, ASSET_CONVERSATION_SUMMARY)
@@ -401,6 +434,38 @@ class TutorOrchestrator(
         )
         assetDao.upsert(item)
         return item
+    }
+
+    private suspend fun conversationSummaryQuestion(
+        settings: AppSettings,
+        thread: ThreadEntity,
+        messages: List<ThreadMessageEntity>
+    ): String {
+        val firstUserText = messages.firstOrNull { it.role == "user" }?.content.orEmpty()
+        val firstImageMessage = messages.firstOrNull { it.role == "user" && !it.imageUri.isNullOrBlank() }
+        if (firstImageMessage?.imageUri != null) {
+            val recognized = runCatching {
+                recognizeQuestionImage(
+                    settings = settings,
+                    imageUri = Uri.parse(firstImageMessage.imageUri),
+                    userHint = firstImageMessage.content.ifBlank { firstUserText }
+                )
+            }.getOrElse { error ->
+                throw IllegalStateException("题干识别失败，请重试收藏：${friendlyModelError(error)}")
+            }
+            cleanQuestionText(recognized.orEmpty())
+                .takeIf { isConcreteQuestionText(it) }
+                ?.let { return it }
+            throw IllegalStateException("题干识别失败，请重试收藏：模型没有返回清晰题干。")
+        }
+        if (looksLikeGeneratedQuestionRequest(firstUserText)) {
+            extractQuestionFromAssistantMessages(messages)?.let { return it }
+        }
+        return listOf(firstUserText, thread.questionText, thread.title)
+            .map { cleanQuestionText(it) }
+            .firstOrNull { isConcreteQuestionText(it) }
+            ?: extractQuestionFromAssistantMessages(messages)
+            ?: "本次对话未提取出具体题目"
     }
 
     suspend fun hub(filter: String, query: String = ""): List<LearningAssetEntity> {
@@ -517,10 +582,7 @@ class TutorOrchestrator(
 
     private fun visionAttemptProfiles(settings: AppSettings): List<ApiProfile> {
         val attempts = if (settings.useSeparateVision) {
-            listOf(
-                settings.vision.withFallbackKey(settings.main.apiKey),
-                settings.main
-            )
+            listOf(settings.vision.withFallbackKey(settings.main.apiKey))
         } else {
             listOf(settings.main)
         }
@@ -632,6 +694,23 @@ class TutorOrchestrator(
             .replace("第四题", "第4题")
             .replace("第五题", "第5题")
 
+    private fun isPlaceholderQuestion(value: String): Boolean {
+        val normalized = normalizeQuery(value)
+            .replace(Regex("""[，。！？、；：,.!?;:\s]+"""), "")
+            .trim()
+        return normalized in setOf(
+            "怎么做",
+            "这道题怎么做",
+            "这题怎么做",
+            "这道题",
+            "这题",
+            "帮我看看",
+            "讲一下",
+            "求解",
+            "解答"
+        )
+    }
+
     private fun localContext(matches: List<LocalQuestionMatch>): String =
         if (matches.isEmpty()) "未命中本地题库。"
         else matches.joinToString("\n\n") { match ->
@@ -644,11 +723,22 @@ class TutorOrchestrator(
             "【${item.title}】\n$matchNote\n原题：${item.problemText}\n知识点：${item.knowledgePoints}\n${item.answerMarkdown.take(2500)}"
         }
 
+    private fun assetContextPrompt(asset: LearningAssetEntity): String =
+        """
+        【复习卡片】
+        标题：${asset.title}
+        知识点：${asset.knowledgePoints.ifBlank { "待归类" }}
+        类型：${asset.type}
+
+        【卡片内容】
+        ${asset.content.take(7000)}
+        """.trimIndent()
+
     private fun titleFrom(question: String, match: QuestionEntity?): String =
         match?.title ?: question.lineSequence().firstOrNull()?.take(30)?.ifBlank { "数学题解析" } ?: "数学题解析"
 
     private fun summaryTitle(markdown: String, fallback: String = ""): String {
-        val skipped = setOf("原题", "题目", "题目识别", "核心问题", "知识点", "涉及知识点", "解题/复盘思路", "复盘思路", "易错提醒", "复习卡", "复习卡片")
+        val skipped = setOf("问题", "原题", "题目", "题目识别", "核心问题", "知识点", "涉及知识点", "解题/复盘思路", "复盘思路", "易错提醒", "复习卡", "复习卡片")
         val headingCandidates = markdown.lineSequence()
             .map { it.trim() }
             .filter { it.startsWith("## ") || it.startsWith("# ") }
@@ -661,6 +751,7 @@ class TutorOrchestrator(
             .filter { heading -> heading.isNotBlank() && heading !in skipped }
             .toList()
         val sectionCandidates = listOf(
+            sectionContent(markdown, "问题"),
             sectionContent(markdown, "原题"),
             sectionContent(markdown, "题目识别"),
             sectionContent(markdown, "核心问题")
@@ -695,7 +786,7 @@ class TutorOrchestrator(
     private fun looksLikeGenericTitle(value: String): Boolean {
         val text = value.trim()
         if (text.isBlank()) return true
-        val generic = setOf("对话总结", "复习卡", "复习卡片", "图片题目", "数学题解析", "原题未识别成功", "题目未收到", "核心问题")
+        val generic = setOf("对话总结", "复习卡", "复习卡片", "图片题目", "数学题解析", "问题来自图片，原题暂未识别成功", "本次收藏的问题未明确记录", "原题未识别成功", "题目未收到", "核心问题")
         return text in generic || (text.length <= 4 && text.contains("题"))
     }
 
@@ -726,12 +817,19 @@ class TutorOrchestrator(
 
     private fun normalizeConversationSummary(markdown: String, sourceQuestion: String): String {
         val source = cleanQuestionText(sourceQuestion)
-            .takeIf { it.isNotBlank() && !looksLikeQuestionPlaceholder(it) }
-            ?: "原题未识别成功"
-        val withoutOriginal = removeSectionByTitle(markdown, setOf("原题", "题目", "题目识别")).trim()
+            .takeIf { isConcreteQuestionText(it) }
+        val extracted = extractQuestionFromMarkdown(markdown)
+        val sourceIsGeneratedRequest = looksLikeGeneratedQuestionRequest(sourceQuestion)
+        val question = when {
+            source != null && !sourceIsGeneratedRequest -> source
+            extracted != null -> extracted
+            source != null -> source
+            else -> "本次对话未提取出具体题目"
+        }
+        val withoutOriginal = removeSectionByTitle(markdown, setOf("问题", "原题", "题目", "题目识别")).trim()
         return buildString {
-            append("## 原题\n\n")
-            append(source)
+            append("## 问题\n\n")
+            append(question)
             if (withoutOriginal.isNotBlank()) {
                 append("\n\n")
                 append(withoutOriginal)
@@ -748,8 +846,80 @@ class TutorOrchestrator(
 
     private fun looksLikeQuestionPlaceholder(value: String): Boolean {
         val text = value.trim()
-        return text in setOf("这道题", "图片题目", "数学题解析") ||
+        val normalized = text.replace(Regex("""[\s，。！？!?,.：:]+"""), "")
+        return normalized in setOf("怎么做", "这道题", "这题", "这个题", "图片题目", "数学题解析", "帮我看看", "求解", "本次对话未提取出具体题目") ||
+            (normalized.length <= 6 && (normalized.contains("怎么做") || normalized.contains("如何做"))) ||
             text.length <= 4 && text.contains("题")
+    }
+
+    private fun looksLikeGeneratedQuestionRequest(value: String): Boolean {
+        val normalized = normalizeQuery(value)
+            .replace(Regex("""[\s，。！？!?,.：:]+"""), "")
+            .trim()
+        if (normalized.isBlank()) return false
+        val requestMarkers = listOf("来一道", "出一道", "推荐一道", "给我一道", "练一道", "生成一道", "找一道", "来个", "出个", "给个", "推荐个")
+        val problemMarkers = listOf("题", "例题", "大题", "选择题", "证明题", "计算题")
+        return requestMarkers.any { normalized.contains(it) } && problemMarkers.any { normalized.contains(it) }
+    }
+
+    private fun extractQuestionFromAssistantMessages(messages: List<ThreadMessageEntity>): String? =
+        messages.asSequence()
+            .filter { it.role == "assistant" }
+            .mapNotNull { extractQuestionFromMarkdown(it.content) }
+            .firstOrNull()
+
+    private fun extractQuestionFromMarkdown(markdown: String): String? {
+        val sectionCandidate = sectionContentByTitles(markdown, setOf("问题", "题目", "题目识别", "原题", "题干", "完整题目"))
+            ?.let { cleanQuestionText(it) }
+            ?.takeIf { isConcreteQuestionText(it) }
+        if (sectionCandidate != null) return sectionCandidate
+
+        val plainCandidate = plainTitleBlock(markdown, setOf("问题", "题目", "原题", "题干"))
+            ?.let { cleanQuestionText(it) }
+            ?.takeIf { isConcreteQuestionText(it) }
+        if (plainCandidate != null) return plainCandidate
+
+        return markdown.lineSequence()
+            .map { it.trim() }
+            .windowed(size = 5, step = 1, partialWindows = true)
+            .map { lines -> cleanQuestionText(lines.joinToString("\n")) }
+            .firstOrNull { isConcreteQuestionText(it) }
+    }
+
+    private fun sectionContentByTitles(markdown: String, titles: Set<String>): String? {
+        val titlePattern = titles.joinToString("|") { Regex.escape(it) }
+        val match = Regex("(?s)(?:^|\\n)#{1,4}\\s*($titlePattern)\\s*[:：]?\\s*\\n(.*?)(?=\\n#{1,4}\\s+|\\z)")
+            .find(markdown)
+            ?: return null
+        return match.groupValues.getOrNull(2)?.trim()
+    }
+
+    private fun plainTitleBlock(markdown: String, titles: Set<String>): String? {
+        val lines = markdown.lines()
+        lines.forEachIndexed { index, rawLine ->
+            val normalized = rawLine.trim().trim('：', ':')
+            if (normalized in titles) {
+                return lines.drop(index + 1)
+                    .takeWhile { line ->
+                        val value = line.trim()
+                        value.isBlank() || (value !in titles && !value.startsWith("## "))
+                    }
+                    .joinToString("\n")
+                    .trim()
+            }
+        }
+        return null
+    }
+
+    private fun isConcreteQuestionText(value: String): Boolean {
+        val text = cleanQuestionText(value)
+        if (text.length < 10) return false
+        if (looksLikeQuestionPlaceholder(text) || looksLikeGenericTitle(text) || looksLikeGeneratedQuestionRequest(text)) return false
+        val markers = listOf(
+            "设", "已知", "求", "证明", "计算", "判断", "若", "令", "矩阵", "函数", "积分", "级数",
+            "概率", "特征值", "特征向量", "线性", "二次型", "\\(", "\\[", "A =", "lim", "sin", "cos"
+        )
+        return markers.any { text.contains(it, ignoreCase = true) }
     }
 
     private fun summarizeLocalMatches(matches: List<LocalQuestionMatch>): String =

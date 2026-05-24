@@ -186,7 +186,7 @@ fun SelectedImageThumbnail(uri: Uri?, onRemove: () -> Unit, modifier: Modifier =
                 .border(1.dp, Line, RoundedCornerShape(14.dp)),
             factory = { context ->
                 android.widget.ImageView(context).apply {
-                    scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 }
             },

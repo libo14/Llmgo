@@ -95,7 +95,7 @@ fun ProcessingScreen(state: AppUiState, actions: AppViewModel) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Spacer(Modifier.height(18.dp))
-        Text("Kaoyan MathAgent", fontSize = 28.sp, color = Ink, fontWeight = FontWeight.Bold)
+        Text("Llmgo", fontSize = 28.sp, color = Ink, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Crossfade(
             targetState = if (error == null) processingSubtitle(state.status) else "解析遇到问题",

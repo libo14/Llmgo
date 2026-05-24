@@ -49,6 +49,7 @@ data class AppUiState(
     val currentFollowUp: FollowUpResult? = null,
     val currentThreadBundle: LearningAssetEntity? = null,
     val currentConversationSummary: LearningAssetEntity? = null,
+    val activeContextAsset: LearningAssetEntity? = null,
     val currentThreadId: String? = null,
     val chatMessages: List<ThreadMessageEntity> = emptyList(),
     val recentThreads: List<ThreadEntity> = emptyList(),
@@ -69,6 +70,14 @@ data class AppUiState(
     val questionCount: Int = 0
 )
 
+private data class ConversationDraft(
+    val currentThreadId: String?,
+    val text: String,
+    val imageUri: Uri?,
+    val contextAsset: LearningAssetEntity?,
+    val pendingMessageId: String
+)
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.get(application)
     private val settingsStore = SettingsStore(application)
@@ -83,6 +92,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<AppUiState> = _state
     private var workJob: Job? = null
     private var workToken: Int = 0
+    private var lastConversationDraft: ConversationDraft? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -102,6 +112,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 selectedAsset = if (tab == Tab.Hub) it.selectedAsset else null,
                 readerSource = null,
+                activeContextAsset = if (tab == Tab.Study) it.activeContextAsset else null,
                 showProcessingRoute = false
             )
         }
@@ -301,6 +312,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewQuestion() {
+        lastConversationDraft = null
         _state.update {
             it.copy(
                 input = "",
@@ -308,9 +320,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 composerExpanded = true,
                 composerMode = ComposerMode.Solve,
                 currentResult = null,
-                currentThreadBundle = null,
-                currentConversationSummary = null,
-                currentThreadId = null,
+            currentThreadBundle = null,
+            currentConversationSummary = null,
+            activeContextAsset = null,
+            currentThreadId = null,
                 chatMessages = emptyList(),
                 selectedAsset = null,
                 screen = AppScreen.Study,
@@ -326,9 +339,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openThread(thread: ThreadEntity) {
+        lastConversationDraft = null
         viewModelScope.launch(Dispatchers.IO) {
             val messages = db.threadDao().messages(thread.id)
             val summary = orchestrator.conversationSummary(thread.id)
+            val contextAsset = thread.sourceAssetId?.let { assetId -> db.learningAssetDao().findById(assetId) }
             _state.update {
                 it.copy(
                     tab = Tab.Study,
@@ -338,6 +353,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     chatMessages = messages,
                     currentConversationSummary = summary,
                     currentThreadBundle = summary,
+                    activeContextAsset = contextAsset,
                     currentResult = SolveResult(
                         threadId = thread.id,
                         questionText = thread.questionText,
@@ -361,32 +377,56 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun sendConversationMessage() {
         val s = state.value
         if (s.input.isBlank() && s.imageUri == null) return
-        val displayQuestion = s.input.trim().ifBlank { if (s.imageUri != null) "这道题" else "" }
+        val draft = ConversationDraft(
+            currentThreadId = s.currentThreadId,
+            text = s.input,
+            imageUri = s.imageUri,
+            contextAsset = s.activeContextAsset,
+            pendingMessageId = "pending-${UUID.randomUUID()}"
+        )
+        lastConversationDraft = draft
+        submitConversationMessage(draft, appendPending = true)
+    }
+
+    fun retryLastConversationMessage() {
+        val draft = lastConversationDraft ?: return
+        val shouldAppendPending = state.value.chatMessages.none { it.id == draft.pendingMessageId }
+        submitConversationMessage(draft, appendPending = shouldAppendPending)
+    }
+
+    private fun submitConversationMessage(draft: ConversationDraft, appendPending: Boolean) {
+        val displayQuestion = draft.text.trim().ifBlank { if (draft.imageUri != null) "这道题" else "" }
         val pendingMessage = ThreadMessageEntity(
-            id = "pending-${UUID.randomUUID()}",
-            threadId = s.currentThreadId ?: "pending-thread",
+            id = draft.pendingMessageId,
+            threadId = draft.currentThreadId ?: "pending-thread",
             role = "user",
             content = displayQuestion,
-            imageUri = s.imageUri?.toString(),
+            imageUri = draft.imageUri?.toString(),
             createdAt = System.currentTimeMillis()
         )
         _state.update {
             it.copy(
-                chatMessages = it.chatMessages + pendingMessage,
+                chatMessages = if (appendPending) it.chatMessages + pendingMessage else it.chatMessages,
                 input = "",
                 imageUri = null,
                 currentConversationSummary = null,
                 currentThreadBundle = null,
-                status = if (s.imageUri == null) "正在思考" else "正在看图解题",
+                status = if (draft.imageUri == null) "正在思考" else "正在识别题干",
                 errorMessage = null
             )
         }
         launchWork(
-            message = if (s.imageUri == null) "正在思考" else "正在看图解题",
+            message = if (draft.imageUri == null) "正在思考" else "正在识别题干",
             showProcessingRoute = false,
             initialPreview = ""
         ) { isCurrent ->
-            val result = orchestrator.sendConversationTurn(s.settings, s.currentThreadId, s.input, s.imageUri) { progress ->
+            val result = orchestrator.sendConversationTurn(
+                settings = state.value.settings,
+                currentThreadId = draft.currentThreadId,
+                text = draft.text,
+                imageUri = draft.imageUri,
+                contextAsset = draft.contextAsset
+            ) { progress ->
                 if (isCurrent()) {
                     _state.update {
                         it.copy(
@@ -397,14 +437,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (!isCurrent()) return@launchWork
+            lastConversationDraft = null
             val messages = db.threadDao().messages(result.threadId)
             val summary = orchestrator.conversationSummary(result.threadId)
+            val contextAsset = draft.contextAsset ?: db.threadDao().findById(result.threadId)
+                ?.sourceAssetId
+                ?.let { assetId -> db.learningAssetDao().findById(assetId) }
             _state.update {
                 it.copy(
                     currentThreadId = result.threadId,
                     currentResult = result,
                     currentConversationSummary = summary,
                     currentThreadBundle = summary,
+                    activeContextAsset = contextAsset,
                     chatMessages = messages,
                     input = "",
                     imageUri = null,
@@ -606,6 +651,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     reviewSessionForgottenIds = emptySet(),
                     currentThreadBundle = null,
                     currentConversationSummary = null,
+                    activeContextAsset = null,
                     hubFilter = "all",
                     hubQuery = "",
                     status = "已清空收藏夹（$deleted 条）",
@@ -708,9 +754,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun continueWithSelectedAsset() {
         val item = state.value.selectedAsset ?: return
-        val threadId = item.sourceThreadId ?: "asset-${item.id}"
+        lastConversationDraft = null
         val result = SolveResult(
-            threadId = threadId,
+            threadId = "asset-${item.id}",
             questionText = listOf(item.title, item.knowledgePoints).filter { it.isNotBlank() }.joinToString("\n\n"),
             answerMarkdown = item.content,
             route = "asset",
@@ -724,7 +770,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 currentResult = result,
                 currentThreadBundle = item.takeIf { it.type == "thread_bundle" || it.type == "conversation_summary" },
                 currentConversationSummary = item.takeIf { it.type == "conversation_summary" },
-                currentThreadId = threadId,
+                activeContextAsset = item,
+                currentThreadId = null,
+                chatMessages = emptyList(),
                 composerExpanded = true,
                 composerMode = ComposerMode.FollowUp,
                 input = "",
@@ -816,12 +864,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 hub.firstOrNull { it.id == selected.id } ?: selected
             }
             val recentThreads = db.threadDao().recent(30)
+            val currentThread = snapshot.currentThreadId?.let { db.threadDao().findById(it) }
             val chatMessages = snapshot.currentThreadId?.let { db.threadDao().messages(it) } ?: snapshot.chatMessages
             val conversationSummary = snapshot.currentThreadId?.let { orchestrator.conversationSummary(it) }
                 ?: snapshot.currentConversationSummary
             val currentBundle = snapshot.currentThreadBundle?.let { bundle ->
                 db.learningAssetDao().findById(bundle.id) ?: bundle
             }
+            val activeContextAsset = currentThread?.sourceAssetId?.let { assetId ->
+                db.learningAssetDao().findById(assetId)
+            } ?: snapshot.activeContextAsset
             _state.update {
                 it.copy(
                     questionCount = count,
@@ -834,6 +886,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     selectedAsset = selected,
                     currentThreadBundle = currentBundle,
                     currentConversationSummary = conversationSummary,
+                    activeContextAsset = activeContextAsset,
                     chatMessages = chatMessages,
                     recentThreads = recentThreads
                 )

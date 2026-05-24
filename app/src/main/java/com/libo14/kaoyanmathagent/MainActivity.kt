@@ -17,7 +17,7 @@ import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.libo14.kaoyanmathagent.ui.KaoyanMathApp
+import com.libo14.kaoyanmathagent.ui.LlmgoApp
 import com.libo14.kaoyanmathagent.ui.AppViewModel
 import java.io.File
 
@@ -30,7 +30,7 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.state.collectAsStateWithLifecycle()
             CameraAndPickerHost(
                 content = { openCamera, openGallery, openImport ->
-                    KaoyanMathApp(
+                    LlmgoApp(
                         state = state,
                         actions = viewModel,
                         openCamera = openCamera,

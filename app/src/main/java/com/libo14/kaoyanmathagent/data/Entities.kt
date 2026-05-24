@@ -47,6 +47,7 @@ data class ThreadEntity(
     val questionText: String,
     val answerMarkdown: String,
     val sourceQuestionId: String?,
+    val sourceAssetId: String? = null,
     val createdAt: Long,
     val updatedAt: Long
 )

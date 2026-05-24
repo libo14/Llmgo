@@ -29,7 +29,9 @@ import androidx.compose.ui.unit.sp
 import com.libo14.kaoyanmathagent.data.LearningAssetEntity
 import com.libo14.kaoyanmathagent.ui.AppUiState
 import com.libo14.kaoyanmathagent.ui.AppViewModel
-import com.libo14.kaoyanmathagent.ui.render.parseStructuredAnswer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val HubBackground = Color(0xFFF6F8FC)
 private val Navy = Color(0xFF182235)
@@ -99,7 +101,7 @@ private fun SearchBox(state: AppUiState, actions: AppViewModel, modifier: Modifi
             singleLine = true,
             decorationBox = { inner ->
                 if (state.hubQuery.isBlank()) {
-                    Text("⌕  搜索知识点...", color = Color(0xFF93A2B7), fontSize = 16.sp)
+                    Text("⌕  搜索题目、知识点或关键词...", color = Color(0xFF93A2B7), fontSize = 16.sp)
                 }
                 inner()
             }
@@ -304,19 +306,11 @@ private fun tagsFor(item: LearningAssetEntity): List<String> {
 }
 
 private fun reviewCardTitle(item: LearningAssetEntity): String {
-    val sections = parseStructuredAnswer(item.content)
-    val candidates = listOf(
-        sections.firstOrNull { it.title == "原题" }?.content,
-        sections.firstOrNull { it.title == "题目识别" }?.content,
-        sections.firstOrNull { it.title == "核心问题" }?.content,
-        item.title,
-        item.content
-    )
-    return candidates
-        .map { cleanReviewTitle(it.orEmpty()) }
-        .firstOrNull { it.isNotBlank() && !isGenericTitle(it) }
-        ?: "待整理复习卡"
+    return "${formatQuestionTime(item.createdAt)} 的问题"
 }
+
+private fun formatQuestionTime(timestamp: Long): String =
+    SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.CHINA).format(Date(timestamp))
 
 private fun cleanReviewTitle(value: String): String {
     val firstLine = value.lineSequence()
